@@ -1,12 +1,10 @@
+
 import json
+import re
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-
-class PerguntaQuiz(BaseModel):
-    pergunta: str
-    alternativas: list[str]
-    resposta_correta: str
 
 from transformers import (
     T5Tokenizer,
@@ -15,51 +13,125 @@ from transformers import (
     AutoModelForCausalLM
 )
 
+
+# ==========================================
+# CONFIGURAÇÕES
+# ==========================================
+
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-    "http://127.0.0.1:3000",
-    "http://localhost:3000",
-],
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-token_name = "unicamp-dl/ptt5-base-portuguese-vocab"
-model_name = "recogna-nlp/ptt5-base-summ"
-quiz_model_name = "Qwen/Qwen2.5-0.5B-Instruct"
-
-print("Carregando tokenizer...")
-tokenizer = T5Tokenizer.from_pretrained(token_name)
-
-print("Carregando modelo...")
-model = T5ForConditionalGeneration.from_pretrained(model_name)
-
-print("Modelo carregado com sucesso!")
-
-print("Carregando modelo de quiz...")
-
-quiz_tokenizer = AutoTokenizer.from_pretrained(quiz_model_name)
-
-quiz_model = AutoModelForCausalLM.from_pretrained(quiz_model_name)
-
-print("Modelo de quiz carregado com sucesso!")
 
 class TextoEntrada(BaseModel):
     texto: str
 
 
+# ==========================================
+# MODELOS DE IA
+# ==========================================
+
+token_name = "unicamp-dl/ptt5-base-portuguese-vocab"
+
+# MODELO DE RESUMO
+model_name = "recogna-nlp/ptt5-base-summ-cstnews"
+
+# MODELO DO QUIZ
+quiz_model_name = "Qwen/Qwen2.5-1.5B-Instruct"
+
+
+print("Carregando modelo de resumo...")
+
+tokenizer = T5Tokenizer.from_pretrained(token_name)
+model = T5ForConditionalGeneration.from_pretrained(model_name)
+
+print("Modelo de resumo carregado!")
+
+
+print("Carregando modelo de quiz...")
+
+quiz_tokenizer = AutoTokenizer.from_pretrained(quiz_model_name)
+quiz_model = AutoModelForCausalLM.from_pretrained(quiz_model_name)
+
+print("Modelo de quiz carregado!")
+
+
+# ==========================================
+# FUNÇÃO PARA EXTRAIR JSON
+# ==========================================
+
+def extrair_json(resposta):
+    resposta = resposta.strip()
+
+    resposta = re.sub(
+        r"```json\s*",
+        "",
+        resposta,
+        flags=re.IGNORECASE
+    )
+
+    resposta = resposta.replace("```", "").strip()
+
+    inicio = resposta.find("{")
+
+    if inicio == -1:
+        raise ValueError("O modelo não retornou um JSON válido.")
+
+    nivel = 0
+    dentro_string = False
+    escape = False
+
+    for i in range(inicio, len(resposta)):
+        caractere = resposta[i]
+
+        if escape:
+            escape = False
+            continue
+
+        if caractere == "\\" and dentro_string:
+            escape = True
+            continue
+
+        if caractere == '"':
+            dentro_string = not dentro_string
+            continue
+
+        if not dentro_string:
+            if caractere == "{":
+                nivel += 1
+
+            elif caractere == "}":
+                nivel -= 1
+
+                if nivel == 0:
+                    trecho = resposta[inicio:i + 1]
+                    return json.loads(trecho)
+
+    raise ValueError("O JSON retornado pelo modelo está incompleto.")
+
+
+# ==========================================
+# ROTA DE RESUMO
+# ==========================================
+
 @app.post("/resumir")
 def resumir(dados: TextoEntrada):
+
     texto = dados.texto.strip()
 
     if not texto:
         return {"erro": "Digite um texto para resumir."}
 
-    inputs = tokenizer.encode(
+    inputs = tokenizer(
         texto,
         max_length=512,
         truncation=True,
@@ -67,10 +139,12 @@ def resumir(dados: TextoEntrada):
     )
 
     summary_ids = model.generate(
-        inputs,
-        max_length=256,
-        min_length=32,
-        num_beams=5,
+        input_ids=inputs["input_ids"],
+        attention_mask=inputs["attention_mask"],
+        max_new_tokens=150,
+        min_new_tokens=30,
+        num_beams=4,
+        length_penalty=1.0,
         no_repeat_ngram_size=3,
         early_stopping=True
     )
@@ -78,75 +152,93 @@ def resumir(dados: TextoEntrada):
     resumo = tokenizer.decode(
         summary_ids[0],
         skip_special_tokens=True
-    )
+    ).strip()
 
     return {"resumo": resumo}
 
 
+# ==========================================
+# ROTA DE QUIZ
+# ==========================================
 
 @app.post("/quiz")
 def gerar_quiz(dados: TextoEntrada):
+
     texto = dados.texto.strip()
 
     if not texto:
-        return {"erro": "Digite um texto para gerar o quiz."}
+        return {"erro": "Digite um texto para gerar um quiz."}
 
     mensagens = [
-    {
-    "role": "system",
-    "content": """
+        {
+            "role": "system",
+            "content": """
 Você é um professor especialista em criar questões educacionais.
 
-Sua tarefa é criar exatamente 5 perguntas de múltipla escolha com base EXCLUSIVAMENTE no texto fornecido pelo usuário.
+Crie EXATAMENTE 3 perguntas de múltipla escolha usando SOMENTE o texto enviado.
 
-REGRAS OBRIGATÓRIAS:
+REGRAS:
 
-1. Todas as perguntas devem ser respondíveis usando informações presentes no texto.
-2. Nunca invente informações, dados, explicações ou acontecimentos.
-3. Não faça perguntas sobre informações que não aparecem no texto.
-4. Cada pergunta deve abordar um aspecto diferente do conteúdo.
-5. Cada pergunta deve possuir exatamente 4 alternativas.
-6. As alternativas devem ser identificadas como A), B), C) e D).
-7. Apenas uma alternativa pode estar correta.
-8. As alternativas incorretas devem ser plausíveis e relacionadas ao assunto.
-9. Nunca repita alternativas.
-10. Não use palavras ou conceitos aleatórios que não tenham relação com o texto.
-11. A resposta_correta deve conter somente a letra da alternativa correta: A, B, C ou D.
-12. Revise todas as perguntas e respostas antes de finalizar.
+1. Crie exatamente 3 perguntas.
+2. Cada pergunta deve abordar uma informação diferente do texto.
+3. Não invente informações.
+4. Cada pergunta deve ter exatamente 4 alternativas.
+5. As alternativas devem começar com A), B), C) e D).
+6. Somente uma alternativa pode estar correta.
+7. As alternativas incorretas devem ser plausíveis.
+8. A resposta_correta deve conter somente A, B, C ou D.
+9. Não repita perguntas.
+10. Não inclua informações externas ao texto.
 
-FORMATO DE SAÍDA:
+RETORNE SOMENTE JSON VÁLIDO.
 
-Retorne exclusivamente um JSON válido, sem Markdown, sem explicações e sem texto adicional.
+Não escreva explicações, introduções ou Markdown.
 
 Use exatamente esta estrutura:
 
 {
     "perguntas": [
         {
-            "pergunta": "Texto da pergunta",
+            "pergunta": "Pergunta aqui",
             "alternativas": [
-                "A) Alternativa",
-                "B) Alternativa",
-                "C) Alternativa",
-                "D) Alternativa"
+                "A) Alternativa A",
+                "B) Alternativa B",
+                "C) Alternativa C",
+                "D) Alternativa D"
             ],
             "resposta_correta": "A"
+        },
+        {
+            "pergunta": "Pergunta aqui",
+            "alternativas": [
+                "A) Alternativa A",
+                "B) Alternativa B",
+                "C) Alternativa C",
+                "D) Alternativa D"
+            ],
+            "resposta_correta": "B"
+        },
+        {
+            "pergunta": "Pergunta aqui",
+            "alternativas": [
+                "A) Alternativa A",
+                "B) Alternativa B",
+                "C) Alternativa C",
+                "D) Alternativa D"
+            ],
+            "resposta_correta": "C"
         }
     ]
 }
 """
-},
+        },
         {
             "role": "user",
             "content": (
-                "Crie exatamente 5 perguntas de múltipla escolha com base no texto abaixo. "
-                "Cada pergunta deve ter 4 alternativas identificadas por A), B), C) e D). "
-                "O campo resposta_correta deve conter somente a letra da alternativa correta. "
-                "Distribua as letras corretas entre as perguntas sempre que possível. "
-                'Use esta estrutura JSON: '
-                '{"perguntas":[{"pergunta":"...","alternativas":["A) ...","B) ...",'
-                '"C) ...","D) ..."],"resposta_correta":"A"}]}\n\n'
-                f"Texto:\n{texto}"
+                "Crie exatamente 3 perguntas com 4 alternativas cada, "
+                "usando exclusivamente o texto abaixo. "
+                "Retorne somente o JSON solicitado.\n\n"
+                f"TEXTO:\n{texto}"
             )
         }
     ]
@@ -157,54 +249,135 @@ Use exatamente esta estrutura:
         add_generation_prompt=True
     )
 
-    entradas = quiz_tokenizer(prompt, return_tensors="pt")
+    entradas = quiz_tokenizer(
+        prompt,
+        return_tensors="pt"
+    )
 
     saida = quiz_model.generate(
         **entradas,
-        max_new_tokens=700,
+        max_new_tokens=1000,
         do_sample=False,
-        pad_token_id=quiz_tokenizer.eos_token_id
+        pad_token_id=quiz_tokenizer.eos_token_id,
+        eos_token_id=quiz_tokenizer.eos_token_id
     )
 
-    novos_tokens = saida[0][entradas["input_ids"].shape[1]:]
+    novos_tokens = saida[0][
+        entradas["input_ids"].shape[1]:
+    ]
 
-    resposta = quiz_tokenizer.decode(
+    resposta_bruta = quiz_tokenizer.decode(
         novos_tokens,
         skip_special_tokens=True
     ).strip()
 
-    # Remove blocos Markdown que o modelo pode adicionar
-    resposta = resposta.strip()
-
-    if resposta.startswith("```"):
-        linhas = resposta.splitlines()
-
-        if linhas[0].startswith("```"):
-            linhas = linhas[1:]
-
-        if linhas and linhas[-1].strip() == "```":
-            linhas = linhas[:-1]
-
-        resposta = "\n".join(linhas).strip()
-
-    print("RESPOSTA BRUTA DO QUIZ:")
-    print(resposta)
+    print("\n========== RESPOSTA BRUTA DO QUIZ ==========")
+    print(resposta_bruta)
+    print("============================================\n")
 
     try:
-        quiz = json.loads(resposta)
 
-        if isinstance(quiz, str):
-            quiz = json.loads(quiz)
+        quiz = extrair_json(resposta_bruta)
 
-        if not isinstance(quiz, dict) or "perguntas" not in quiz:
-            raise ValueError("O JSON não contém a lista de perguntas.")
+        if not isinstance(quiz, dict):
+            raise ValueError("O resultado não é um objeto JSON.")
 
-        return quiz
+        perguntas = quiz.get("perguntas")
 
+        if not isinstance(perguntas, list):
+            raise ValueError("O JSON não contém uma lista de perguntas.")
 
-    except (json.JSONDecodeError, ValueError) as erro:
+        perguntas = perguntas[:3]
+
+        if len(perguntas) != 3:
+            raise ValueError(
+                f"O modelo gerou apenas {len(perguntas)} perguntas. "
+                "São necessárias 3."
+            )
+
+        perguntas_validas = []
+
+        for indice, pergunta in enumerate(perguntas):
+
+            if not isinstance(pergunta, dict):
+                raise ValueError(
+                    f"A pergunta {indice + 1} está em formato inválido."
+                )
+
+            texto_pergunta = pergunta.get("pergunta")
+            alternativas = pergunta.get("alternativas")
+            resposta_correta = pergunta.get("resposta_correta")
+
+            if (
+                not isinstance(texto_pergunta, str)
+                or not texto_pergunta.strip()
+            ):
+                raise ValueError(
+                    f"A pergunta {indice + 1} não possui um enunciado válido."
+                )
+
+            if not isinstance(alternativas, list) or len(alternativas) != 4:
+                raise ValueError(
+                    f"A pergunta {indice + 1} precisa ter exatamente 4 alternativas."
+                )
+
+            if not all(
+                isinstance(alternativa, str) and alternativa.strip()
+                for alternativa in alternativas
+            ):
+                raise ValueError(
+                    f"A pergunta {indice + 1} possui alternativas inválidas."
+                )
+
+            resposta_correta = str(resposta_correta).strip()
+
+            letras = ["A", "B", "C", "D"]
+
+            if resposta_correta.upper() in letras:
+                resposta_correta = resposta_correta.upper()
+
+            else:
+                alternativas_normalizadas = [
+                    str(alt).strip().casefold()
+                    for alt in alternativas
+                ]
+
+                resposta_normalizada = resposta_correta.casefold()
+
+                if resposta_normalizada in alternativas_normalizadas:
+                    indice_resposta = alternativas_normalizadas.index(
+                        resposta_normalizada
+                    )
+
+                    resposta_correta = letras[indice_resposta]
+
+                else:
+                    raise ValueError(
+                        f"Resposta inválida na pergunta {indice + 1}: "
+                        f"{resposta_correta}"
+                    )
+
+            perguntas_validas.append({
+                "pergunta": texto_pergunta.strip(),
+                "alternativas": [
+                    alternativa.strip()
+                    for alternativa in alternativas
+                ],
+                "resposta_correta": resposta_correta
+            })
+
+        print("Quiz validado com sucesso!")
+        print("Quantidade de perguntas:", len(perguntas_validas))
+
         return {
-            "erro": str(erro),
-            "resposta_modelo": resposta
+            "perguntas": perguntas_validas
         }
 
+    except (json.JSONDecodeError, ValueError, TypeError) as erro:
+
+        print("ERRO AO GERAR QUIZ:", str(erro))
+
+        return {
+            "erro": str(erro),
+            "resposta_modelo": resposta_bruta
+        }
